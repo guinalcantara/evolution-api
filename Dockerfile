@@ -13,6 +13,7 @@ COPY ./package*.json ./
 COPY ./scripts ./scripts
 COPY ./tsconfig.json ./
 COPY ./tsup.config.ts ./
+COPY ./patches ./patches
 
 RUN npm ci --silent
 
