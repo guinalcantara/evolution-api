@@ -1,24 +1,23 @@
 diff --git a/node_modules/baileys/lib/Socket/messages-recv.js b/node_modules/baileys/lib/Socket/messages-recv.js
-index f2e2e10..b9d82c2 100644
+index f2e2e10..b4c5669 100644
 --- a/node_modules/baileys/lib/Socket/messages-recv.js
 +++ b/node_modules/baileys/lib/Socket/messages-recv.js
-@@ -911,6 +911,15 @@ export const makeMessagesRecvSocket = (config) => {
-             await sendMessageAck(node);
+@@ -1156,6 +1156,14 @@ export const makeMessagesRecvSocket = (config) => {
+             // }
          }
      };
 +    const handleStatus = async (node) => {
-+        // The offline queue loop has no catch: a throw here would stall it for this socket
 +        try {
 +            await sendMessageAck(node);
 +        }
 +        catch (error) {
-+            onUnexpectedError(error, 'acking status');
++            onUnexpectedError(error, 'acking status stanza');
 +        }
 +    };
-     const handleNotification = async (node) => {
-         const remoteJid = node.attrs.from;
-         if (shouldIgnoreJid(remoteJid) && remoteJid !== S_WHATSAPP_NET) {
-@@ -1171,7 +1180,8 @@ export const makeMessagesRecvSocket = (config) => {
+     /// processes a node with the given function
+     /// and adds the task to the existing buffer if we're buffering events
+     const processNodeWithBuffer = async (node, identifier, exec) => {
+@@ -1171,7 +1179,8 @@ export const makeMessagesRecvSocket = (config) => {
              ['message', handleMessage],
              ['call', handleCall],
              ['receipt', handleReceipt],
@@ -28,13 +27,48 @@ index f2e2e10..b9d82c2 100644
          ]);
          const nodes = [];
          let isProcessing = false;
-@@ -1220,6 +1230,9 @@ export const makeMessagesRecvSocket = (config) => {
+@@ -1220,6 +1229,9 @@ export const makeMessagesRecvSocket = (config) => {
      ws.on('CB:notification', async (node) => {
          await processNode('notification', node, 'handling notification', handleNotification);
      });
 +    ws.on('CB:status', async (node) => {
-+        await processNode('status', node, 'handling status', handleStatus);
++        await processNode('status', node, 'acking status stanza', handleStatus);
 +    });
      ws.on('CB:ack,class:message', (node) => {
          handleBadAck(node).catch(error => onUnexpectedError(error, 'handling bad ack'));
      });
+diff --git a/node_modules/baileys/lib/Utils/messages-media.js b/node_modules/baileys/lib/Utils/messages-media.js
+index 0d32dfb..44bb096 100644
+--- a/node_modules/baileys/lib/Utils/messages-media.js
++++ b/node_modules/baileys/lib/Utils/messages-media.js
+@@ -574,6 +574,9 @@ export const getWAUploadToServer = ({ customUploadHosts, fetchAgent, logger, opt
+     };
+ };
+ const getMediaRetryKey = (mediaKey) => {
++    if (typeof mediaKey === 'string') {
++        mediaKey = Buffer.from(mediaKey.replace('data:;base64,', ''), 'base64');
++    }
+     return hkdf(mediaKey, 32, { info: 'WhatsApp Media Retry Notification' });
+ };
+ /**
+diff --git a/node_modules/baileys/lib/Utils/messages.js b/node_modules/baileys/lib/Utils/messages.js
+index eff7a53..eac7365 100644
+--- a/node_modules/baileys/lib/Utils/messages.js
++++ b/node_modules/baileys/lib/Utils/messages.js
+@@ -789,9 +789,14 @@ const REUPLOAD_REQUIRED_STATUS = [410, 404];
+  */
+ export const downloadMediaMessage = async (message, type, options, ctx) => {
+     const result = await downloadMsg().catch(async (error) => {
++        const errorStatus = typeof error?.status === 'number'
++            ? error.status
++            : typeof error?.output?.statusCode === 'number'
++                ? error.output.statusCode
++                : undefined;
+         if (ctx &&
+-            typeof error?.status === 'number' && // treat errors with status as HTTP failures requiring reupload
+-            REUPLOAD_REQUIRED_STATUS.includes(error.status)) {
++            typeof errorStatus === 'number' && // treat errors with status as HTTP failures requiring reupload
++            REUPLOAD_REQUIRED_STATUS.includes(errorStatus)) {
+             ctx.logger.info({ key: message.key }, 'sending reupload media request...');
+             // request reupload
+             message = await ctx.reuploadRequest(message);
