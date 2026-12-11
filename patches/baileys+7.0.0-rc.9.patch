@@ -1,8 +1,58 @@
+diff --git a/node_modules/baileys/lib/Signal/lid-mapping.js b/node_modules/baileys/lib/Signal/lid-mapping.js
+index d0a7318..2c7dafb 100644
+--- a/node_modules/baileys/lib/Signal/lid-mapping.js
++++ b/node_modules/baileys/lib/Signal/lid-mapping.js
+@@ -17,6 +17,8 @@ export class LIDMappingStore {
+     async storeLIDPNMappings(pairs) {
+         // Validate inputs
+         const pairMap = {};
++        // original pairs (as given) whose mapping is new or changed, keyed by PN user
++        const writtenPairs = {};
+         for (const { lid, pn } of pairs) {
+             if (!((isLidUser(lid) && isPnUser(pn)) || (isPnUser(lid) && isLidUser(pn)))) {
+                 this.logger.warn(`Invalid LID-PN mapping: ${lid}, ${pn}`);
+@@ -25,7 +27,7 @@ export class LIDMappingStore {
+             const lidDecoded = jidDecode(lid);
+             const pnDecoded = jidDecode(pn);
+             if (!lidDecoded || !pnDecoded)
+-                return;
++                return [];
+             const pnUser = pnDecoded.user;
+             const lidUser = lidDecoded.user;
+             let existingLidUser = this.mappingCache.get(`pn:${pnUser}`);
+@@ -44,6 +46,7 @@ export class LIDMappingStore {
+                 continue;
+             }
+             pairMap[pnUser] = lidUser;
++            writtenPairs[pnUser] = { lid, pn };
+         }
+         this.logger.trace({ pairMap }, `Storing ${Object.keys(pairMap).length} pn mappings`);
+         await this.keys.transaction(async () => {
+@@ -58,6 +61,7 @@ export class LIDMappingStore {
+                 this.mappingCache.set(`lid:${lidUser}`, pnUser);
+             }
+         }, 'lid-mapping');
++        return Object.values(writtenPairs);
+     }
+     /**
+      * Get LID for PN - Returns device-specific LID based on user mapping
 diff --git a/node_modules/baileys/lib/Socket/messages-recv.js b/node_modules/baileys/lib/Socket/messages-recv.js
-index f2e2e10..b4c5669 100644
+index f2e2e10..c9f3f1a 100644
 --- a/node_modules/baileys/lib/Socket/messages-recv.js
 +++ b/node_modules/baileys/lib/Socket/messages-recv.js
-@@ -1156,6 +1156,14 @@ export const makeMessagesRecvSocket = (config) => {
+@@ -844,7 +844,10 @@ export const makeMessagesRecvSocket = (config) => {
+             fromMe,
+             participant: attrs.participant
+         };
+-        if (shouldIgnoreJid(remoteJid) && remoteJid !== S_WHATSAPP_NET) {
++        // a group retry receipt asks us to resend a message we sent: never ignore it,
++        // or that participant's device stays on "waiting for this message"
++        const isGroupRetry = attrs.type === 'retry' && isJidGroup(remoteJid);
++        if (!isGroupRetry && shouldIgnoreJid(remoteJid) && remoteJid !== S_WHATSAPP_NET) {
+             logger.debug({ remoteJid }, 'ignoring receipt from jid');
+             await sendMessageAck(node);
+             return;
+@@ -1156,6 +1159,14 @@ export const makeMessagesRecvSocket = (config) => {
              // }
          }
      };
@@ -17,7 +67,7 @@ index f2e2e10..b4c5669 100644
      /// processes a node with the given function
      /// and adds the task to the existing buffer if we're buffering events
      const processNodeWithBuffer = async (node, identifier, exec) => {
-@@ -1171,7 +1179,8 @@ export const makeMessagesRecvSocket = (config) => {
+@@ -1171,7 +1182,8 @@ export const makeMessagesRecvSocket = (config) => {
              ['message', handleMessage],
              ['call', handleCall],
              ['receipt', handleReceipt],
@@ -27,7 +77,7 @@ index f2e2e10..b4c5669 100644
          ]);
          const nodes = [];
          let isProcessing = false;
-@@ -1220,6 +1229,9 @@ export const makeMessagesRecvSocket = (config) => {
+@@ -1220,6 +1232,9 @@ export const makeMessagesRecvSocket = (config) => {
      ws.on('CB:notification', async (node) => {
          await processNode('notification', node, 'handling notification', handleNotification);
      });
@@ -37,6 +87,46 @@ index f2e2e10..b4c5669 100644
      ws.on('CB:ack,class:message', (node) => {
          handleBadAck(node).catch(error => onUnexpectedError(error, 'handling bad ack'));
      });
+diff --git a/node_modules/baileys/lib/Socket/messages-send.js b/node_modules/baileys/lib/Socket/messages-send.js
+index 074978f..a5047d0 100644
+--- a/node_modules/baileys/lib/Socket/messages-send.js
++++ b/node_modules/baileys/lib/Socket/messages-send.js
+@@ -188,16 +188,27 @@ export const makeMessagesSocket = (config) => {
+             const lidResults = result.list.filter(a => !!a.lid);
+             if (lidResults.length > 0) {
+                 logger.trace('Storing LID maps from device call');
+-                await signalRepository.lidMapping.storeLIDPNMappings(lidResults.map(a => ({ lid: a.lid, pn: a.id })));
+-                // Force-refresh sessions for newly mapped LIDs to align identity addressing
+-                try {
+-                    const lids = lidResults.map(a => a.lid);
+-                    if (lids.length) {
+-                        await assertSessions(lids, true);
++                const written = (await signalRepository.lidMapping.storeLIDPNMappings(lidResults.map(a => ({ lid: a.lid, pn: a.id })))) || [];
++                const newLids = new Set(written.map(p => p.lid));
++                const knownLids = lidResults.map(a => a.lid).filter(lid => !newLids.has(lid));
++                // Force-refresh sessions only for newly mapped (or changed) LIDs to align identity addressing.
++                // This runs on every device-cache miss: forcing known LIDs replaced the open session
++                // with each contact's primary device on almost every send (WhiskeySockets/Baileys#3067).
++                if (newLids.size) {
++                    try {
++                        await assertSessions([...newLids], true);
++                    }
++                    catch (e) {
++                        logger.warn({ e, count: newLids.size }, 'failed to assert sessions for newly mapped LIDs');
+                     }
+                 }
+-                catch (e) {
+-                    logger.warn({ e, count: lidResults.length }, 'failed to assert sessions for newly mapped LIDs');
++                if (knownLids.length) {
++                    try {
++                        await assertSessions(knownLids);
++                    }
++                    catch (e) {
++                        logger.warn({ e, count: knownLids.length }, 'failed to assert sessions for known LIDs');
++                    }
+                 }
+             }
+             const extracted = extractDeviceJids(result?.list, authState.creds.me.id, authState.creds.me.lid, ignoreZeroDevices);
 diff --git a/node_modules/baileys/lib/Utils/messages-media.js b/node_modules/baileys/lib/Utils/messages-media.js
 index 0d32dfb..44bb096 100644
 --- a/node_modules/baileys/lib/Utils/messages-media.js
