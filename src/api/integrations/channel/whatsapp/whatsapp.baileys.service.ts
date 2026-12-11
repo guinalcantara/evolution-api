@@ -647,9 +647,27 @@ export class BaileysStartupService extends ChannelStartupService {
         }
       }
 
-      return webMessageInfo[0].message;
+      return webMessageInfo[0]?.message ?? undefined;
     } catch {
-      return { conversation: '' };
+      // Baileys treats any truthy value as "found": an empty message would be relayed on a retry
+      // and the recipient would stay on "waiting for this message" (evolution-api#2705).
+      return undefined;
+    }
+  }
+
+  /**
+   * Resolves a `@lid` user JID to its phone JID (`<number>@s.whatsapp.net`) through the
+   * LID↔PN mapping Baileys keeps. Returns null for non-LID JIDs or when no mapping is known.
+   */
+  public async resolveLidToPn(jid?: string | null): Promise<string | null> {
+    if (!jid?.endsWith('@lid')) return null;
+    try {
+      const pn = await this.client?.signalRepository?.lidMapping?.getPNForLID(jid);
+      const normalized = pn ? jidNormalizedUser(pn) : null;
+      return normalized && normalized.endsWith('@s.whatsapp.net') ? normalized : null;
+    } catch (error) {
+      this.logger.warn(`Could not resolve LID ${jid}: ${error?.message}`);
+      return null;
     }
   }
 
@@ -1387,13 +1405,21 @@ export class BaileysStartupService extends ChannelStartupService {
           let resolvedParticipantAlt = rawKey.participantAlt;
           let resolvedAddressingMode = (rawKey as any).addressingMode;
 
-          if (resolvedRemoteJid?.endsWith('@lid') && resolvedRemoteJidAlt) {
-            resolvedRemoteJid = rawKey.remoteJidAlt;
+          // Without remoteJidAlt/participantAlt, fall back to the stored LID↔PN mapping so the same
+          // person is not saved (and sent to Chatwoot) once by phone and once by LID.
+          const remoteJidPn =
+            rawKey.remoteJidAlt ||
+            (await this.resolveLidToPn(rawKey.remoteJid?.endsWith('@lid') ? rawKey.remoteJid : null));
+          if (resolvedRemoteJid?.endsWith('@lid') && remoteJidPn) {
+            resolvedRemoteJid = remoteJidPn;
             resolvedRemoteJidAlt = rawKey.remoteJid;
             resolvedAddressingMode = 'pn';
           }
-          if (resolvedParticipant?.endsWith('@lid') && resolvedParticipantAlt) {
-            resolvedParticipant = rawKey.participantAlt;
+          const participantPn =
+            rawKey.participantAlt ||
+            (await this.resolveLidToPn(rawKey.participant?.endsWith('@lid') ? rawKey.participant : null));
+          if (resolvedParticipant?.endsWith('@lid') && participantPn) {
+            resolvedParticipant = participantPn;
             resolvedParticipantAlt = rawKey.participant;
           }
 

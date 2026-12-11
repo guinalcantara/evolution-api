@@ -345,7 +345,8 @@ export class ChatwootService {
           avatar_url: avatar_url,
         };
 
-        if ((jid && jid.includes('@')) || !jid) {
+        // A LID is not a phone number: such a contact is known by its identifier only.
+        if (((jid && jid.includes('@')) || !jid) && !jid?.endsWith('@lid')) {
           data['phone_number'] = `+${phoneNumber}`;
         }
       } else {
@@ -367,7 +368,9 @@ export class ChatwootService {
         return null;
       }
 
-      const findContact = await this.findContact(instance, phoneNumber);
+      const findContact = jid?.endsWith('@lid')
+        ? await this.findContactByIdentifier(instance, jid)
+        : await this.findContact(instance, phoneNumber);
 
       const contactId = findContact?.id;
 
@@ -462,42 +465,34 @@ export class ChatwootService {
       return null;
     }
 
-    // Direct search by query (q) - most common way to search by identifier/email/phone
-    const contact = (await (client as any).get('contacts/search', {
-      params: {
-        q: identifier,
-        sort: 'name',
-      },
-    })) as any;
+    // ChatwootClient has no generic get/post (client.get threw "is not a function"), so use the SDK
+    // search and the filter endpoint. Search matches partially, so only an exact identifier counts.
+    // The provider is read once: this service is shared and this.provider can change across awaits.
+    // Based on evolution-api#2848 / #2754.
+    const { accountId } = this.provider;
+    const config = this.getClientCwConfig();
 
-    if (contact && contact.data && contact.data.payload && contact.data.payload.length > 0) {
-      return contact.data.payload[0];
+    try {
+      const searched = (await client.contacts.search({ accountId, q: identifier })) as any;
+      const found = searched?.payload?.find((contact) => contact.identifier === identifier);
+      if (found) return found;
+    } catch (error) {
+      this.logger.error(`Error searching contact by identifier: ${error}`);
     }
 
-    // Fallback for older API versions or different response structures
-    if (contact && contact.payload && contact.payload.length > 0) {
-      return contact.payload[0];
-    }
-
-    // Try search by attribute
-    const contactByAttr = (await (client as any).post('contacts/filter', {
-      payload: [
-        {
-          attribute_key: 'identifier',
-          filter_operator: 'equal_to',
-          values: [identifier],
-          query_operator: null,
+    try {
+      const filtered = (await chatwootRequest(config, {
+        method: 'POST',
+        url: `/api/v1/accounts/${accountId}/contacts/filter`,
+        body: {
+          payload: [
+            { attribute_key: 'identifier', filter_operator: 'equal_to', values: [identifier], query_operator: null },
+          ],
         },
-      ],
-    })) as any;
-
-    if (contactByAttr && contactByAttr.payload && contactByAttr.payload.length > 0) {
-      return contactByAttr.payload[0];
-    }
-
-    // Check inside data property if using axios interceptors wrapper
-    if (contactByAttr && contactByAttr.data && contactByAttr.data.payload && contactByAttr.data.payload.length > 0) {
-      return contactByAttr.data.payload[0];
+      })) as any;
+      if (filtered?.payload?.length > 0) return filtered.payload[0];
+    } catch (error) {
+      this.logger.error(`Error filtering contact by identifier: ${error}`);
     }
 
     return null;
@@ -659,9 +654,16 @@ export class ChatwootService {
   }
 
   public async createConversation(instance: InstanceDto, body: any) {
-    const isLid = body.key.addressingMode === 'lid';
     const isGroup = body.key.remoteJid.endsWith('@g.us');
-    const phoneNumber = isLid && !isGroup ? body.key.remoteJidAlt : body.key.remoteJid;
+    const isLid = body.key.addressingMode === 'lid' || (!isGroup && body.key.remoteJid.endsWith('@lid'));
+    const waInstance = this.waMonitor.waInstances[instance.instanceName];
+    let phoneNumber: string = isLid && !isGroup ? body.key.remoteJidAlt || body.key.remoteJid : body.key.remoteJid;
+    // Without remoteJidAlt, try the LID↔PN mapping before falling back to the LID itself.
+    if (!isGroup && phoneNumber?.endsWith('@lid')) {
+      phoneNumber = (await waInstance?.resolveLidToPn?.(phoneNumber)) || phoneNumber;
+    }
+    // A LID that could not be resolved is not a phone number: look the contact up by identifier only.
+    const unresolvedLid = !isGroup && phoneNumber.endsWith('@lid');
     const { remoteJid } = body.key;
     const cacheKey = `${instance.instanceName}:createConversation-${remoteJid}`;
     const lockKey = `${instance.instanceName}:lock:createConversation-${remoteJid}`;
@@ -671,8 +673,22 @@ export class ChatwootService {
 
     try {
       // Processa atualização de contatos já criados @lid
-      if (phoneNumber && remoteJid && !isGroup) {
+      if (phoneNumber && remoteJid && !isGroup && !unresolvedLid) {
         const contact = await this.findContact(instance, phoneNumber.split('@')[0]);
+
+        // A contact created while only the LID was known has no real phone number:
+        // give it the phone number now instead of creating a second contact.
+        const lidJid = [remoteJid, body.key.remoteJidAlt].find((jid) => jid?.endsWith('@lid'));
+        if (!contact && lidJid) {
+          const lidContact = await this.findContactByIdentifier(instance, lidJid);
+          if (lidContact) {
+            await this.updateContact(instance, lidContact.id, {
+              identifier: phoneNumber,
+              phone_number: `+${phoneNumber.split('@')[0]}`,
+            });
+          }
+        }
+
         if (contact && contact.identifier !== remoteJid) {
           this.logger.verbose(
             `Identifier needs update: (contact.identifier: ${contact.identifier}, phoneNumber: ${phoneNumber}, body.key.remoteJidAlt: ${remoteJid}`,
@@ -762,7 +778,11 @@ export class ChatwootService {
           const group = await this.waMonitor.waInstances[instance.instanceName].client.groupMetadata(chatId);
           this.logger.verbose(`Group metadata: JID:${group.JID} - Subject:${group?.subject || group?.Name}`);
 
-          const participantJid = isLid && !body.key.fromMe ? body.key.participantAlt : body.key.participant;
+          let participantJid: string =
+            isLid && !body.key.fromMe ? body.key.participantAlt || body.key.participant : body.key.participant;
+          if (participantJid?.endsWith('@lid')) {
+            participantJid = (await waInstance?.resolveLidToPn?.(participantJid)) || participantJid;
+          }
           nameContact = `${group.subject} (GROUP)`;
 
           const picture_url = await this.waMonitor.waInstances[instance.instanceName].profilePicture(
@@ -799,7 +819,9 @@ export class ChatwootService {
         this.logger.verbose(`Contact profile picture URL: ${JSON.stringify(picture_url)}`);
 
         this.logger.verbose(`Searching contact for: ${chatId}`);
-        let contact = await this.findContact(instance, chatId);
+        let contact = unresolvedLid
+          ? await this.findContactByIdentifier(instance, phoneNumber)
+          : await this.findContact(instance, chatId);
 
         if (contact) {
           this.logger.verbose(`Found contact: ID:${contact.id} - Name:${contact.name}`);
@@ -2501,6 +2523,23 @@ export class ChatwootService {
         if (!bodyMessage && !isMedia && !reactionMessage && !isInteractiveButtonMessage && buttonOptions.length === 0) {
           this.logger.warn('no body message found');
           return;
+        }
+
+        // The same key.id can arrive twice (device redelivery, or once by phone and once by LID).
+        // Skip it when the inbox already has it, in any conversation (based on evolution-api#2716).
+        if (event === 'messages.upsert' && body.key?.id && this.isImportHistoryAvailable()) {
+          const inbox = await this.getInbox(instance);
+          if (inbox?.id) {
+            const alreadySaved = await chatwootImport.getExistingSourceIds(
+              [`WAID:${body.key.id}`],
+              undefined,
+              inbox.id,
+            );
+            if (alreadySaved?.size > 0) {
+              this.logger.warn(`Message ${body.key.id} already saved on chatwoot, skipping`);
+              return;
+            }
+          }
         }
 
         const getConversation = await this.createConversation(instance, body);

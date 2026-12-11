@@ -1,3 +1,16 @@
+diff --git a/node_modules/baileys/lib/Signal/lid-mapping.d.ts b/node_modules/baileys/lib/Signal/lid-mapping.d.ts
+index df5a26e..418291c 100644
+--- a/node_modules/baileys/lib/Signal/lid-mapping.d.ts
++++ b/node_modules/baileys/lib/Signal/lid-mapping.d.ts
+@@ -9,7 +9,7 @@ export declare class LIDMappingStore {
+     /**
+      * Store LID-PN mapping - USER LEVEL
+      */
+-    storeLIDPNMappings(pairs: LIDMapping[]): Promise<void>;
++    storeLIDPNMappings(pairs: LIDMapping[]): Promise<LIDMapping[]>;
+     /**
+      * Get LID for PN - Returns device-specific LID based on user mapping
+      */
 diff --git a/node_modules/baileys/lib/Signal/lid-mapping.js b/node_modules/baileys/lib/Signal/lid-mapping.js
 index d0a7318..2c7dafb 100644
 --- a/node_modules/baileys/lib/Signal/lid-mapping.js
